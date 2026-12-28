@@ -242,8 +242,17 @@ fn get_cell_styles_xml(styles: &Styles) -> String {
         let name = &cell_style.name;
         let name = escape_xml(name);
         let builtin_id = cell_style.builtin_id;
+        // The builtin id 0 is the Normal style. Custom styles hold a 0 too, but
+        // they have no `builtinId` in the file: with one, Excel reads them as Normal.
+        let is_custom =
+            builtin_id == 0 && xf_id != 0 && !cell_style.name.eq_ignore_ascii_case("Normal");
+        let builtin_id_str = if is_custom {
+            "".to_string()
+        } else {
+            format!(" builtinId=\"{builtin_id}\"")
+        };
         cell_styles_str.push(format!(
-            "<cellStyle xfId=\"{xf_id}\" name=\"{name}\" builtinId=\"{builtin_id}\"/>"
+            "<cellStyle xfId=\"{xf_id}\" name=\"{name}\"{builtin_id_str}/>"
         ));
     }
     let style_count = cell_styles.len();
@@ -284,7 +293,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use ironcalc_base::types::Font;
+    use ironcalc_base::types::{CellStyles, Font};
 
     // The schema (CT_Font) is a sequence: the children must come in this order
     // or strict readers (the Open XML SDK validator) refuse the file.
@@ -317,5 +326,42 @@ mod tests {
         .map(|tag| xml.find(tag).unwrap())
         .collect();
         assert!(positions.is_sorted(), "{xml}");
+    }
+
+    // builtinId="0" is Excel's Normal: only that style can have it.
+    #[test]
+    fn custom_cell_styles_have_no_builtin_id() {
+        let cell_style = |name: &str, xf_id, builtin_id| CellStyles {
+            name: name.to_string(),
+            xf_id,
+            builtin_id,
+        };
+        let styles = Styles {
+            cell_styles: vec![
+                cell_style("Normal", 0, 0),
+                cell_style("Percent", 1, 5),
+                cell_style("My style", 2, 0),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            get_cell_styles_xml(&styles),
+            "<cellStyles count=\"3\">\
+            <cellStyle xfId=\"0\" name=\"Normal\" builtinId=\"0\"/>\
+            <cellStyle xfId=\"1\" name=\"Percent\" builtinId=\"5\"/>\
+            <cellStyle xfId=\"2\" name=\"My style\"/>\
+            </cellStyles>"
+        );
+        // Excel translates the name of the Normal style
+        let styles = Styles {
+            cell_styles: vec![cell_style("Standard", 0, 0)],
+            ..Default::default()
+        };
+        assert_eq!(
+            get_cell_styles_xml(&styles),
+            "<cellStyles count=\"1\">\
+            <cellStyle xfId=\"0\" name=\"Standard\" builtinId=\"0\"/>\
+            </cellStyles>"
+        );
     }
 }
