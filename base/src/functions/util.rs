@@ -434,6 +434,9 @@ pub(crate) fn build_criteria<'a>(
                 } else {
                     Box::new(move |x| result_is_greater_than_string(x, &v.to_lowercase()))
                 }
+            } else if s == "=" {
+                // Unlike "", it does not match an empty string such as the result of =""
+                Box::new(|x| matches!(x, CalcResult::EmptyCell))
             } else {
                 let v = if let Some(a) = s.strip_prefix('=') {
                     a

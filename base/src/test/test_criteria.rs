@@ -3,6 +3,7 @@
 use crate::calc_result::CalcResult;
 use crate::functions::util::build_criteria;
 use crate::locale::{get_locale, Locale};
+use crate::test::util::new_empty_model;
 use crate::types::DateSystem;
 
 fn en_locale() -> &'static Locale {
@@ -280,4 +281,36 @@ fn test_build_criteria_date_localized_month_name() {
     // falls back to string equality, so no Number cell should match.
     let fn_en = build_criteria(&c, en_locale(), DateSystem::IronCalc);
     assert!(!fn_en(&CalcResult::Number(44941.0)));
+}
+
+// "" counts blank cells and cells that hold an empty text, such as the result
+// of ="". "=" counts only cells that hold nothing at all.
+#[test]
+fn criteria_for_blank_cells() {
+    let mut model = new_empty_model();
+    // A1 and A4 are empty
+    model._set("A2", "=\"\"");
+    model._set("A3", "kiwi");
+    model._set("A5", "0");
+    model._set("A6", "=1/0");
+    for (row, amount) in [(1, "1"), (2, "20"), (3, "300"), (4, "4000"), (5, "50000")] {
+        model._set(&format!("B{row}"), amount);
+    }
+    model._set("D1", "=COUNTIF(A1:A6,\"\")");
+    model._set("D2", "=COUNTIF(A1:A6,\"=\")");
+    model._set("D3", "=COUNTIFS(A1:A6,\"=\",B1:B6,\">1\")");
+    model._set("D4", "=SUMIF(A1:A6,\"\",B1:B6)");
+    model._set("D5", "=SUMIFS(B1:B6,A1:A6,\"=\")");
+    model._set("D6", "=AVERAGEIF(A1:A6,\"=\",B1:B6)");
+    model._set("D7", "=COUNTIF(A1:A6,\"<>\")");
+    model._set("D8", "=COUNTIF(A:A,\"=\")");
+    model.evaluate();
+    assert_eq!(model._get_text("D1"), "3");
+    assert_eq!(model._get_text("D2"), "2");
+    assert_eq!(model._get_text("D3"), "1");
+    assert_eq!(model._get_text("D4"), "4021");
+    assert_eq!(model._get_text("D5"), "4001");
+    assert_eq!(model._get_text("D6"), "2000.5");
+    assert_eq!(model._get_text("D7"), "4");
+    assert_eq!(model._get_text("D8"), "1048572");
 }
