@@ -208,3 +208,34 @@ fn it_does_not_become_valid_by_itself() {
     model.evaluate();
     assert_eq!(model._get_text("A1"), "42");
 }
+
+// https://github.com/ironcalc/IronCalc/issues/2029
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_formula_too_deep_for_the_stack_is_an_error() {
+    // Test threads have 2 MB and the frames of a debug build are large
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut model = new_empty_model();
+            let formulas = [
+                format!("={}1{}", "(".repeat(800), ")".repeat(800)),
+                format!("={}1{}", "ABS(".repeat(500), ")".repeat(500)),
+                format!("=1{}", "+1".repeat(1999)),
+            ];
+            for (row, formula) in (1..).zip(&formulas) {
+                model._set(&format!("A{row}"), formula);
+            }
+            model._set("B1", "=1+1");
+            model.evaluate();
+            for (row, formula) in (1..).zip(&formulas) {
+                assert_eq!(model._get_text(&format!("A{row}")), "#ERROR!");
+                // It is kept as it was typed
+                assert_eq!(&model._get_formula(&format!("A{row}")), formula);
+            }
+            assert_eq!(model._get_text("B1"), "2");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

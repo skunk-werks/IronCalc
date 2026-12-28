@@ -458,7 +458,25 @@ pub struct Parser<'a> {
     /// function/name completion even when the surrounding parse succeeds (`SU`,
     /// `A1+F`) or fails for an unrelated reason (`IF(VLOOK`). See that method.
     trailing_name: Option<(String, usize)>,
+    /// How deep in brackets and arguments the parser is
+    nesting: usize,
+    /// The height of the tree of what was parsed last
+    height: usize,
+    /// The height of the tallest expression inside the brackets or the
+    /// arguments being parsed
+    inner_height: usize,
 }
+
+/// How tall the tree of a formula can be. The functions that calculate,
+/// print and move a formula call themselves once for every level, on a stack
+/// the engine cannot make larger when it runs as WebAssembly. A browser ran
+/// out of it at about 2,000 levels, Bun at about 1,300. `A1+A1+A1` has three
+/// levels, a sum of 256 terms has 256.
+const MAX_HEIGHT: usize = 256;
+
+/// How deep brackets and arguments can go. Excel takes 64 functions, and a
+/// bracket around each argument makes that twice as deep.
+const MAX_NESTING: usize = 128;
 
 pub fn new_parser_english<'a>(
     worksheets: Vec<String>,
@@ -496,6 +514,9 @@ impl<'a> Parser<'a> {
             language,
             expecting_here: vec![ExpectedTokens::Other],
             trailing_name: None,
+            nesting: 0,
+            height: 0,
+            inner_height: 0,
         }
     }
     pub fn set_lexer_mode(&mut self, mode: lexer::LexerMode) {
@@ -641,6 +662,9 @@ impl<'a> Parser<'a> {
         // At the top level a formula may start with an expression or a range.
         self.expecting_here = vec![ExpectedTokens::Range, ExpectedTokens::Other];
         self.trailing_name = None;
+        self.nesting = 0;
+        self.height = 0;
+        self.inner_height = 0;
         let node = self.parse_expr()?;
         // A union needs no parentheses at the top level: `=A1,B1`, or a
         // defined name that is `Sheet1!$A$1:$B$2,Sheet1!$D$6:$E$7`
@@ -776,12 +800,44 @@ impl<'a> Parser<'a> {
         None
     }
 
+    fn too_long(&self, message: &str) -> ParseError {
+        ParseError {
+            formula: self.lexer.get_formula(),
+            expecting: vec![ExpectedTokens::Other],
+            position: 0,
+            message: message.to_string(),
+        }
+    }
+
+    /// The height of a node over a tree of height `left` and the tree that
+    /// was parsed last. An error if that is taller than a formula can be.
+    fn taller(&self, left: usize) -> ParseResult<usize> {
+        let height = left.max(self.height) + 1;
+        if height > MAX_HEIGHT {
+            return Err(self.too_long("The formula has too many operators in a row"));
+        }
+        Ok(height)
+    }
+
     fn parse_expr(&mut self) -> ParseResult<Node> {
+        if self.nesting >= MAX_NESTING {
+            return Err(self.too_long("The formula is nested too deep"));
+        }
+        self.nesting += 1;
+        let result = self.parse_comparison();
+        self.nesting -= 1;
+        self.inner_height = self.inner_height.max(self.height);
+        result
+    }
+
+    fn parse_comparison(&mut self) -> ParseResult<Node> {
         let mut t = self.parse_concat()?;
+        let mut height = self.height;
         let mut next_token = self.lexer.peek_token();
         while let TokenType::Compare(op) = next_token {
             self.lexer.advance_token();
             let p = self.parse_concat()?;
+            height = self.taller(height)?;
             t = Node::CompareKind {
                 kind: op,
                 left: Box::new(t),
@@ -789,30 +845,36 @@ impl<'a> Parser<'a> {
             };
             next_token = self.lexer.peek_token();
         }
+        self.height = height;
         Ok(t)
     }
 
     fn parse_concat(&mut self) -> ParseResult<Node> {
         let mut t = self.parse_term()?;
+        let mut height = self.height;
         let mut next_token = self.lexer.peek_token();
         while next_token == TokenType::And {
             self.lexer.advance_token();
             let p = self.parse_term()?;
+            height = self.taller(height)?;
             t = Node::OpConcatenateKind {
                 left: Box::new(t),
                 right: Box::new(p),
             };
             next_token = self.lexer.peek_token();
         }
+        self.height = height;
         Ok(t)
     }
 
     fn parse_term(&mut self) -> ParseResult<Node> {
         let mut t = self.parse_factor()?;
+        let mut height = self.height;
         let mut next_token = self.lexer.peek_token();
         while let TokenType::Addition(op) = next_token {
             self.lexer.advance_token();
             let p = self.parse_factor()?;
+            height = self.taller(height)?;
             t = Node::OpSumKind {
                 kind: op,
                 left: Box::new(t),
@@ -821,15 +883,18 @@ impl<'a> Parser<'a> {
 
             next_token = self.lexer.peek_token();
         }
+        self.height = height;
         Ok(t)
     }
 
     fn parse_factor(&mut self) -> ParseResult<Node> {
         let mut t = self.parse_prod()?;
+        let mut height = self.height;
         let mut next_token = self.lexer.peek_token();
         while let TokenType::Product(op) = next_token {
             self.lexer.advance_token();
             let p = self.parse_prod()?;
+            height = self.taller(height)?;
             t = Node::OpProductKind {
                 kind: op,
                 left: Box::new(t),
@@ -837,21 +902,25 @@ impl<'a> Parser<'a> {
             };
             next_token = self.lexer.peek_token();
         }
+        self.height = height;
         Ok(t)
     }
 
     fn parse_prod(&mut self) -> ParseResult<Node> {
         let mut t = self.parse_power()?;
+        let mut height = self.height;
         let mut next_token = self.lexer.peek_token();
         while next_token == TokenType::Power {
             self.lexer.advance_token();
             let p = self.parse_power()?;
+            height = self.taller(height)?;
             t = Node::OpPowerKind {
                 left: Box::new(t),
                 right: Box::new(p),
             };
             next_token = self.lexer.peek_token();
         }
+        self.height = height;
         Ok(t)
     }
 
@@ -870,6 +939,12 @@ impl<'a> Parser<'a> {
         }
 
         let mut t = self.parse_intersection()?;
+        // Before the tree is built: a tree that is too tall cannot even be
+        // dropped
+        if self.height + minus_count > MAX_HEIGHT {
+            return Err(self.too_long("The formula has too many operators in a row"));
+        }
+        self.height += minus_count;
         for _ in 0..minus_count {
             t = Node::UnaryKind {
                 kind: token::OpUnary::Minus,
@@ -879,6 +954,7 @@ impl<'a> Parser<'a> {
         next_token = self.lexer.peek_token();
         while next_token == TokenType::Percent {
             self.lexer.advance_token();
+            self.height = self.taller(0)?;
             t = Node::UnaryKind {
                 kind: token::OpUnary::Percentage,
                 right: Box::new(t),
@@ -910,7 +986,9 @@ impl<'a> Parser<'a> {
             ) {
                 break;
             }
+            let height = self.height;
             let p = self.parse_range()?;
+            self.height = self.taller(height)?;
             t = Node::OpIntersectKind {
                 left: Box::new(t),
                 right: Box::new(p),
@@ -944,7 +1022,9 @@ impl<'a> Parser<'a> {
         let next_token = self.lexer.peek_token();
         if next_token == TokenType::Colon {
             self.lexer.advance_token();
+            let height = self.height;
             let p = self.parse_primary()?;
+            self.height = self.taller(height)?;
             return Ok(Node::OpRangeKind {
                 left: Box::new(t),
                 right: Box::new(p),
@@ -1048,6 +1128,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> ParseResult<Node> {
+        let outer = std::mem::replace(&mut self.inner_height, 0);
+        let result = self.parse_primary_inner();
+        self.height = self.inner_height + 1;
+        self.inner_height = outer;
+        result
+    }
+
+    fn parse_primary_inner(&mut self) -> ParseResult<Node> {
         let mut next_token = self.lexer.next_token();
         // In a cell of a table, `[Amount]` and `[[#This Row],[Amount]]` refer
         // to that table, as `Table1[Amount]` does (Excel writes them so in a file)

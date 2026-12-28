@@ -13,6 +13,9 @@ mod test_issue_483;
 mod test_lambda;
 mod test_languages;
 mod test_let;
+// The tests need threads with a larger stack
+#[cfg(not(target_family = "wasm"))]
+mod test_limits;
 mod test_locales;
 mod test_move_formula;
 mod test_partial_parsing;
